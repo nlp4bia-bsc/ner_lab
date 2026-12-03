@@ -24,7 +24,7 @@ function as a keyword argument, so **the YAML keys are exactly the parameter nam
 pages document. The CLI knows nothing about any task's keys.
 
 Task names are namespaced by subpackage: `core.` for the torch-free contracts, `ner.` for
-clinical NER, `nel.` for entity linking.
+clinical NER, `nel.` for entity linking, `selection.` for document selection.
 
 | `task` | Function | Parameters |
 |---|---|---|
@@ -39,6 +39,8 @@ clinical NER, `nel.` for entity linking.
 | `ner.predict_multihead` | `lab.ner.predict_multihead` | [multihead.md](ner/multihead.md) |
 | `ner.analyze_predictions` | `lab.ner.analyze_predictions` | [analyze-predictions.md](ner/analyze-predictions.md) |
 | `nel.link_entities` | `lab.nel.link_entities` | [link-entities.md](nel/link-entities.md) |
+| `selection.encode_documents` | `lab.selection.encode_documents` | [encode-documents.md](selection/encode-documents.md) |
+| `selection.select_documents` | `lab.selection.select_documents` | [select-documents.md](selection/select-documents.md) |
 
 `lab tasks` prints the same list, and marks any task whose extra is not installed in the
 current environment. Running such a task fails with the `pip install lab[<extra>]` that fixes

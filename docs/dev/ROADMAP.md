@@ -24,7 +24,13 @@ token inside an entity, so an entity starting mid-word keeps its `B`; and
 `ner.train_multihead` / `ner.search_multihead` take `architecture: crf`, a chain per head,
 saved as `multihead_crf`. `work`'s sigmoid multilabel, unified ensembles and device/batch
 decoding commits are still to port, one stage each.
-Verification stands at 1,414 checks across fifteen scripts, all passing, plus one deliberate
+Cold-start document selection was ported as `lab.selection` on 2026-12-03 (D163–D173), ported
+from Fernando Gallego's `feat/selection-&-analysis`: `selection.encode_documents` and
+`selection.select_documents`, seven selectors (six on document vectors and `type_coverage` on the
+entities a corpus already carries), combined by truncated Borda count. The branch's
+model-based selectors (`uncertainty`, `uncertainty-facility`, PATRON, DEUCE) are not ported:
+they wait until `lab` produces a document-level uncertainty itself.
+Verification stands at 1,501 checks across sixteen scripts, all passing, plus one deliberate
 skip — the NER-API equivalence no longer applies to byte-level tokenizers, whose token
 offsets `tokenize_document` trims and NER-API's `DataLoader` does not, and for the others it
 no longer compares the word-dependent `labels` and `word_ids` (D114); see
@@ -47,6 +53,11 @@ consumes is confirmed (Q16).
 - **Checking persisted embeddings on a real encoder.** D107–D111 are verified with a tiny
   local model only. On a GPU machine, with the SympTEMIST gazetteer and test mentions: recall@k
   and MRR from a loaded index must equal a fresh build's.
+- **Checking selection's language-model encoders on real models.** `transformer` and `alps`
+  are verified on a miniature random BERT only (`verify_selection.py`). On a GPU machine,
+  with BioLORD-2023-M and a masked LM on a real pool: `encode_documents` must finish in
+  reasonable time, and kcenter or facility location on its vectors should cover visibly more
+  of the pool than `random`.
 
 ## Open questions
 
