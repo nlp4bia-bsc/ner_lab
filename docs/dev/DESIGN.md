@@ -82,9 +82,10 @@ lab/
 ├── core/    data contracts, I/O, provenance, task registry.  No torch.
 ├── ner/     clinical NER: encoding, models, training, HPO, inference.
 ├── nel/     entity linking: matching, retrieval, reranking, fusion.
+├── selection/  cold-start document selection: representations, selectors, consensus.
 └── cli.py   one entry point, `lab`.
 
-core  <-  { ner, nel, xlt }
+core  <-  { ner, nel, selection, xlt }
 ```
 
 `core` imports nothing from a task subpackage, and a task subpackage never imports another

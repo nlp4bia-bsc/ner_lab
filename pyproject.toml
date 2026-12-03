@@ -45,7 +45,11 @@ nel = [
     "faiss-gpu>=1.14.3; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "faiss-cpu>=1.14.3; sys_platform != 'linux' or platform_machine != 'x86_64'",
 ]
-all = ["lab[ner,nel]"]
+selection = [
+    "lab[torch]",
+    "scikit-learn>=1.3",
+]
+all = ["lab[ner,nel,selection]"]
 
 [project.scripts]
 lab = "lab.cli:main"

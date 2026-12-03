@@ -10,7 +10,7 @@ from pathlib import Path
 from _harness import Checks, run
 
 SRC = Path(__file__).resolve().parent.parent / "src" / "lab"
-TASK_SUBPACKAGES = ("ner", "nel")
+TASK_SUBPACKAGES = ("ner", "nel", "selection")
 TORCH_MODULES = ("torch", "datasets", "accelerate", "ray", "optuna")
 
 
