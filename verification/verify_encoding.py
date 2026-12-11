@@ -432,6 +432,31 @@ def verify_words(checks: Checks, tokenizers: dict) -> None:
         ],
     )
 
+    def piece_word_labels(entities: list[dict]) -> list[tuple[str, str]]:
+        labelled = build_iob2_labels(tokens, entities, "DISEASE")
+        labels = build_row(labelled, vocabulary["label2id"], [], [])["labels"]
+
+        return [
+            (token["token"], "IGNORED" if label == IGNORE_INDEX else id2label[label])
+            for token, label in zip(tokens[:3], labels)
+        ]
+
+    checks.equal(
+        "an entity starting on a bare ▁ opens on the word after it, not as an orphan I",
+        piece_word_labels([{"start": 3, "end": 6, "label": "DISEASE", "text": " ΑΥ"}]),
+        [("▁και", "O"), ("▁", "IGNORED"), ("ΑΥ", "B-DISEASE")],
+    )
+    checks.equal(
+        "an entity starting on a bare ▁ stays apart from one of its type just before it",
+        piece_word_labels(
+            [
+                {"start": 0, "end": 3, "label": "DISEASE", "text": "και"},
+                {"start": 3, "end": 6, "label": "DISEASE", "text": " ΑΥ"},
+            ]
+        ),
+        [("▁και", "B-DISEASE"), ("▁", "IGNORED"), ("ΑΥ", "B-DISEASE")],
+    )
+
     def word_labels(text: str, entities: list[dict]) -> list[tuple[str, str]]:
         tokens = tokenize_document(text, tokenizers["bert"])
         labelled = build_iob2_labels(tokens, entities, "DISEASE")

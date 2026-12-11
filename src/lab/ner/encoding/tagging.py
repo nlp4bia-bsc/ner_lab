@@ -11,6 +11,10 @@ def build_iob2_labels(tokens: list[dict], entities: list[dict], target_label: st
     `target_label` never sees another type's boundaries. A token counts as part of
     an entity when their spans overlap at all, which stays correct when an entity
     boundary does not land on a token boundary.
+
+    A token that belongs to no word, such as SentencePiece's bare `▁`, never opens an
+    entity: `build_label_ids` drops it, so a `B` there would leave the next word an orphan
+    `I`, or merge the entity into one of its type just before it (D174).
     """
     target_entities = sorted(
         (entity for entity in entities if entity["label"] == target_label),
@@ -34,7 +38,9 @@ def build_iob2_labels(tokens: list[dict], entities: list[dict], target_label: st
             entity is not None and token["start"] < entity["end"] and token["end"] > entity["start"]
         )
 
-        if overlaps:
+        if overlaps and token["word_id"] is None:
+            label = f"I-{target_label}" if inside else "O"
+        elif overlaps:
             label = f"I-{target_label}" if inside else f"B-{target_label}"
             inside = True
         else:
