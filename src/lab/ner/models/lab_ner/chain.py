@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn as nn
 
 from .bio import bio_constraint_masks, normalize_id2label
 
 INITIAL_SCORE_RANGE = 0.1
+EXCLUDED_SCORE = -1e4
 
 
 class ConstrainedChain(nn.Module):
@@ -95,13 +98,14 @@ class ConstrainedChain(nn.Module):
         An empty chain's is zero, the weight of its one empty path.
         """
         with torch.autocast(device_type=emissions.device.type, enabled=False):
-            alphas = self._forward_scores(emissions.float(), mask)
-
-            if not alphas:
+            if emissions.shape[1] == 0:
                 return emissions.new_zeros(emissions.shape[0], self.num_heads, dtype=torch.float32)
 
-            _, _, end = self._potentials()
-            log_partition = torch.logsumexp(alphas[-1] + end, dim=-1)
+            start, transitions, end = self._potentials(EXCLUDED_SCORE)
+            alphas = _forward_scores(
+                emissions.float(), mask, start, transitions, EXCLUDED_SCORE, _log_matmul
+            )
+            log_partition = torch.logsumexp(alphas[:, -1] + end, dim=-1)
 
         return torch.where(mask.any(dim=1), log_partition, torch.zeros_like(log_partition))
 
@@ -143,37 +147,26 @@ class ConstrainedChain(nn.Module):
     def viterbi(self, emissions: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """
         Each chain's best allowed tag path, `[batch, width, heads]`, `-100` past its end.
+
+        The best scores are prefix products in the `(max, +)` semiring, every step's
+        backpointers are taken from them at once, and the path is read back by composing
+        the backpointers: `ceil(log2(width))` parallel steps each way. The sums are grouped
+        differently from a step-by-step recursion, so where two paths tie to float32
+        rounding either may come back.
         """
         with torch.autocast(device_type=emissions.device.type, enabled=False):
             emissions = emissions.float()
-            start, transitions, end = self._potentials()
-            width = emissions.shape[1]
             tags = torch.full(mask.shape, -100, dtype=torch.long, device=emissions.device)
 
-            if width == 0:
+            if emissions.shape[1] == 0:
                 return tags
 
-            score = start + emissions[:, 0]
-            backpointers = []
+            start, transitions, end = self._potentials(-torch.inf)
+            scores = _forward_scores(emissions, mask, start, transitions, -torch.inf, _max_matmul)
+            backpointers = (scores[:, :-1, :, :, None] + transitions).argmax(dim=-2)
+            last = (scores[:, -1] + end).argmax(dim=-1)
 
-            for step in range(1, width):
-                best, backpointer = (score.unsqueeze(-1) + transitions).max(dim=-2)
-                stepped = best + emissions[:, step]
-                score = torch.where(mask[:, step, :, None], stepped, score)
-                backpointers.append(backpointer)
-
-            state = (score + end).argmax(dim=-1)
-
-            for step in range(width - 1, -1, -1):
-                tags[:, step] = torch.where(mask[:, step], state, -100)
-
-                if step == 0:
-                    break
-
-                previous = backpointers[step - 1].gather(-1, state.unsqueeze(-1)).squeeze(-1)
-                state = torch.where(mask[:, step], previous, state)
-
-        return tags
+        return torch.where(mask, _backtrack(backpointers, mask, last), tags)
 
     def log_marginals(self, emissions: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """
@@ -185,25 +178,17 @@ class ConstrainedChain(nn.Module):
         """
         with torch.autocast(device_type=emissions.device.type, enabled=False):
             emissions = emissions.float()
-            alphas = self._forward_scores(emissions, mask)
 
-            if not alphas:
+            if emissions.shape[1] == 0:
                 return torch.zeros_like(emissions)
 
-            _, transitions, end = self._potentials()
-            log_partition = torch.logsumexp(alphas[-1] + end, dim=-1, keepdim=True)
-            beta = end.expand_as(alphas[-1])
-            marginals = []
+            start, transitions, end = self._potentials(-torch.inf)
+            alphas = _forward_scores(emissions, mask, start, transitions, -torch.inf, _log_matmul)
+            betas = _backward_scores(emissions, mask, transitions, end, -torch.inf)
+            log_partition = torch.logsumexp(alphas[:, -1] + end, dim=-1)
+            marginals = alphas + betas - log_partition[:, None, :, None]
 
-            for step in range(emissions.shape[1] - 1, -1, -1):
-                marginal = alphas[step] + beta - log_partition
-                marginals.append(torch.where(mask[:, step, :, None], marginal, 0.0))
-
-                following = (emissions[:, step] + beta).unsqueeze(-2)
-                stepped = torch.logsumexp(transitions + following, dim=-1)
-                beta = torch.where(mask[:, step, :, None], stepped, beta)
-
-        return torch.stack(marginals[::-1], dim=1)
+        return torch.where(mask[..., None], marginals, 0.0)
 
     def _constraint_masks(self) -> tuple[list[bool], list[list[bool]]]:
         if self.constrain_transitions:
@@ -211,28 +196,18 @@ class ConstrainedChain(nn.Module):
 
         return [False] * self.num_tags, [[False] * self.num_tags for _ in range(self.num_tags)]
 
-    def _potentials(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        start = self.start_transitions.float().masked_fill(self.invalid_start, -torch.inf)
-        transitions = self.transitions.float().masked_fill(self.invalid_transitions, -torch.inf)
+    def _potentials(self, excluded: float) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Start, transition and end scores, the excluded ones set to `excluded`.
+
+        `-inf` gives them no weight at all; the loss takes `EXCLUDED_SCORE`, whose weight
+        is zero in float32 too, so that no gradient is taken through `logsumexp` of `-inf`
+        alone, which is NaN.
+        """
+        start = self.start_transitions.float().masked_fill(self.invalid_start, excluded)
+        transitions = self.transitions.float().masked_fill(self.invalid_transitions, excluded)
 
         return start, transitions, self.end_transitions.float()
-
-    def _forward_scores(self, emissions: torch.Tensor, mask: torch.Tensor) -> list[torch.Tensor]:
-        start, transitions, _ = self._potentials()
-
-        if emissions.shape[1] == 0:
-            return []
-
-        alpha = start + emissions[:, 0]
-        alphas = [alpha]
-
-        for step in range(1, emissions.shape[1]):
-            stepped = torch.logsumexp(alpha.unsqueeze(-1) + transitions, dim=-2)
-            stepped = stepped + emissions[:, step]
-            alpha = torch.where(mask[:, step, :, None], stepped, alpha)
-            alphas.append(alpha)
-
-        return alphas
 
     def _check_tags(self, tags: torch.Tensor, mask: torch.Tensor) -> None:
         unknown = mask & ((tags < 0) | (tags >= self.num_tags))
@@ -262,3 +237,107 @@ class ConstrainedChain(nn.Module):
 
 def _initial_scores(*shape: int) -> torch.Tensor:
     return torch.empty(*shape).uniform_(-INITIAL_SCORE_RANGE, INITIAL_SCORE_RANGE)
+
+
+def _forward_scores(
+    emissions: torch.Tensor,
+    mask: torch.Tensor,
+    start: torch.Tensor,
+    transitions: torch.Tensor,
+    excluded: float,
+    matmul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+) -> torch.Tensor:
+    """
+    Each step's score of the paths ending in each tag, `[batch, width, heads, tags]`.
+
+    The log total weight with `_log_matmul`, the best path's score with `_max_matmul`. A
+    step past a chain's end repeats the last one. The recursion is a product of one matrix
+    per step in the semiring, so it runs as a prefix scan; the start scores are the first
+    matrix, every row the same.
+    """
+    batch_size, _, num_heads, num_tags = emissions.shape
+    first = (start + emissions[:, 0])[:, None, :, None, :]
+    first = first.expand(batch_size, 1, num_heads, num_tags, num_tags)
+    steps = _step_matrices(emissions, mask, transitions, excluded)
+
+    return _prefix_products(torch.cat([first, steps], dim=1), matmul)[..., 0, :]
+
+
+def _backward_scores(
+    emissions: torch.Tensor,
+    mask: torch.Tensor,
+    transitions: torch.Tensor,
+    end: torch.Tensor,
+    excluded: float,
+) -> torch.Tensor:
+    """
+    Each step's log total weight of the continuations from each tag, `[batch, width, heads, tags]`.
+
+    The suffix products of `_forward_scores`' matrices, the end scores appended, are the
+    transposed prefix products of the transposed matrices in reverse order.
+    """
+    batch_size, _, num_heads, num_tags = emissions.shape
+    last = end[None, None, :, None, :].expand(batch_size, 1, num_heads, num_tags, num_tags)
+    steps = _step_matrices(emissions, mask, transitions, excluded).transpose(-1, -2).flip(1)
+
+    return _prefix_products(torch.cat([last, steps], dim=1), _log_matmul).flip(1)[..., 0, :]
+
+
+def _step_matrices(
+    emissions: torch.Tensor, mask: torch.Tensor, transitions: torch.Tensor, excluded: float
+) -> torch.Tensor:
+    """Each step's transition and emission scores, `[batch, width - 1, heads, tags, tags]`; past
+    a chain's end the semiring's identity, `excluded` off the diagonal."""
+    num_tags = emissions.shape[-1]
+    steps = transitions + emissions[:, 1:, :, None, :]
+    identity = torch.full((num_tags, num_tags), excluded, device=emissions.device)
+
+    return torch.where(mask[:, 1:, :, None, None], steps, identity.fill_diagonal_(0.0))
+
+
+def _prefix_products(
+    matrices: torch.Tensor, matmul: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """Inclusive prefix products along dimension 1 under `matmul`, in `ceil(log2(width))`
+    parallel steps (Hillis and Steele)."""
+    offset = 1
+
+    while offset < matrices.shape[1]:
+        products = matmul(matrices[:, :-offset], matrices[:, offset:])
+        matrices = torch.cat([matrices[:, :offset], products], dim=1)
+        offset *= 2
+
+    return matrices
+
+
+def _log_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return torch.logsumexp(left[..., :, :, None] + right[..., None, :, :], dim=-2)
+
+
+def _max_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+    return (left[..., :, :, None] + right[..., None, :, :]).amax(dim=-2)
+
+
+def _backtrack(backpointers: torch.Tensor, mask: torch.Tensor, last: torch.Tensor) -> torch.Tensor:
+    """
+    Every step's tag on the best path, `[batch, width, heads]`, from the last step's.
+
+    Step `t`'s backpointers map its tag to step `t - 1`'s, the identity past a chain's end;
+    composing them from the end by pointer jumping gives all steps' maps at once.
+    """
+    batch_size, _, num_heads, num_tags = backpointers.shape
+    identity = torch.arange(num_tags, device=backpointers.device).expand(
+        batch_size, 1, num_heads, num_tags
+    )
+    maps = torch.where(mask[:, 1:, :, None], backpointers, identity)
+    maps = torch.cat([maps, identity], dim=1).flip(1)
+    offset = 1
+
+    while offset < maps.shape[1]:
+        composed = maps[:, offset:].gather(-1, maps[:, :-offset])
+        maps = torch.cat([maps[:, :offset], composed], dim=1)
+        offset *= 2
+
+    last = last[:, None, :, None].expand(batch_size, maps.shape[1], num_heads, 1)
+
+    return maps.flip(1).gather(-1, last)[..., 0]

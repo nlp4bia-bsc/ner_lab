@@ -152,6 +152,89 @@ def verify_against_brute_force(checks: Checks, constrained: bool) -> None:
         )
 
 
+def sequential_reference(chain, emissions, head: int, length: int) -> dict:
+    """The forward-backward and max-product recursions step by step, in float64."""
+    import torch
+
+    start, transitions, end = (
+        scores[head].detach().double()
+        for scores in (chain.start_transitions, chain.transitions, chain.end_transitions)
+    )
+    start = start.masked_fill(chain.invalid_start, -math.inf)
+    transitions = transitions.masked_fill(chain.invalid_transitions, -math.inf)
+    emissions = emissions[:length].double()
+
+    alphas, best = [start + emissions[0]], start + emissions[0]
+
+    for step in range(1, length):
+        alphas.append(torch.logsumexp(alphas[-1][:, None] + transitions, dim=0) + emissions[step])
+        best = (best[:, None] + transitions).max(dim=0).values + emissions[step]
+
+    betas = [end]
+
+    for step in range(length - 1, 0, -1):
+        betas.insert(0, torch.logsumexp(transitions + emissions[step] + betas[0], dim=1))
+
+    log_partition = torch.logsumexp(alphas[-1] + end, dim=0)
+
+    return {
+        "log_partition": float(log_partition),
+        "marginals": (torch.stack(alphas) + torch.stack(betas) - log_partition).exp(),
+        "best_score": float((best + end).max()),
+        "path_score": lambda path: float(
+            start[path[0]]
+            + emissions[torch.arange(length), path].sum()
+            + transitions[path[:-1], path[1:]].sum()
+            + end[path[-1]]
+        ),
+    }
+
+
+def verify_long_chains(checks: Checks) -> None:
+    import torch
+
+    generator = torch.Generator().manual_seed(13)
+    width, num_heads = 300, 2
+    chain = random_chain(num_heads)
+    emissions = torch.randn(4, width, num_heads, 3, generator=generator) * 4
+    lengths = torch.tensor([[300, 1], [173, 299], [2, 0], [64, 300]])
+    mask = torch.arange(width)[None, :, None] < lengths[:, None, :]
+
+    log_partition = chain.log_partition(emissions, mask).detach()
+    marginals = chain.log_marginals(emissions, mask).exp()
+    viterbi = chain.viterbi(emissions, mask)
+    partition_ok = marginals_ok = viterbi_ok = True
+
+    for row in range(len(lengths)):
+        for head in range(num_heads):
+            length = int(lengths[row, head])
+
+            if length == 0:
+                continue
+
+            expected = sequential_reference(chain, emissions[row, :, head], head, length)
+            scale = abs(expected["log_partition"])
+            partition_ok &= (
+                abs(float(log_partition[row, head]) - expected["log_partition"]) < 1e-5 * scale
+            )
+            marginals_ok &= bool(
+                torch.allclose(
+                    marginals[row, :length, head].double(), expected["marginals"], atol=1e-3
+                )
+            )
+            path_score = expected["path_score"](viterbi[row, :length, head])
+            viterbi_ok &= abs(path_score - expected["best_score"]) < 1e-5 * abs(expected["best_score"])
+
+    emissions.requires_grad_(True)
+    tags = viterbi.clamp_min(0)
+    chain.loss(emissions, tags, mask).backward()
+
+    checks.check("long chains: log-partition matches the sequential recursion in float64", partition_ok)
+    checks.check("long chains: marginals match the sequential forward-backward", marginals_ok)
+    checks.check("long chains: the Viterbi path scores the max-product optimum", viterbi_ok)
+    checks.check("long chains: the loss gradient is finite", bool(torch.isfinite(emissions.grad).all()))
+
+
 def verify_loss(checks: Checks) -> None:
     import torch
 
@@ -326,6 +409,7 @@ def main() -> int:
 
     verify_against_brute_force(checks, constrained=True)
     verify_against_brute_force(checks, constrained=False)
+    verify_long_chains(checks)
     verify_loss(checks)
     verify_gold_checks(checks)
     verify_packing(checks)

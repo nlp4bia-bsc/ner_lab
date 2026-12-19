@@ -78,7 +78,7 @@ def verify_crf(checks: Checks) -> None:
         checks.equal("labels sit in the standard id2label", model.config.id2label, ID2LABEL)
         checks.equal("dropout is classifier_dropout", model.config.classifier_dropout, 0.2)
 
-        pretrained = AutoModel.from_pretrained(str(base_model)).state_dict()
+        pretrained = AutoModel.from_pretrained(str(base_model), add_pooling_layer=False).state_dict()
         checks.check(
             "the encoder carries the base model's pretrained weights",
             model.backbone.state_dict().keys() == pretrained.keys()

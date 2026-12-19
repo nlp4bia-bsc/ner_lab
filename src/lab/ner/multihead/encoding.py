@@ -17,6 +17,7 @@ from lab.core.sentences import describe_sentence_segmenter
 from lab.ner.encoding.encoder import (
     BUILTIN_STRATEGIES,
     WindowStrategy,
+    encode_documents,
     read_parquet_documents,
     resolve_window_strategy,
     strategy_name,
@@ -63,6 +64,7 @@ class MultiHeadEncoder:
         context_tokens: int | None = None,
         min_sentence_tokens: int = 4,
         documents_per_batch: int = 500,
+        workers: int | None = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.entity_labels = validate_entity_labels(entity_labels)
@@ -73,6 +75,7 @@ class MultiHeadEncoder:
         self.context_tokens = context_tokens
         self.min_sentence_tokens = min_sentence_tokens
         self.documents_per_batch = documents_per_batch
+        self.workers = workers
 
         self.prefix_ids, self.suffix_ids = special_token_template(tokenizer)
         self.max_content_length = compute_max_content_length(
@@ -119,15 +122,17 @@ class MultiHeadEncoder:
         return [self._row(tokens, window, entities, doc_id) for window in windows]
 
     def _encode(self, documents: Iterable[tuple[str, str, list[dict]]]) -> pd.DataFrame:
-        rows: list[dict] = []
         headless: Counter[str] = Counter()
         heads = set(self.entity_labels)
 
-        for doc_id, text, entities in documents:
-            headless.update(
-                str(entity["label"]) for entity in entities if str(entity["label"]) not in heads
-            )
-            rows.extend(self.encode_document(doc_id, text, entities))
+        def counted(documents):
+            for document in documents:
+                headless.update(
+                    label for entity in document[2] if (label := str(entity["label"])) not in heads
+                )
+                yield document
+
+        rows = [row for rows in encode_documents(self, counted(documents)) for row in rows]
 
         if headless:
             warnings.warn(

@@ -39,11 +39,19 @@ def head_rows(rows: pd.DataFrame, head: int) -> pd.DataFrame:
     through the single-label span and token functions unchanged.
     """
     view = rows.copy()
-    view["labels"] = [
-        [position[head] for position in ensure_int_list(labels)] for labels in rows["labels"]
-    ]
+    view["labels"] = [_head_labels(labels, head) for labels in rows["labels"]]
 
     return view
+
+
+def _head_labels(labels: Any, head: int) -> list[int]:
+    if isinstance(labels, str):
+        labels = ensure_int_list(labels)
+
+    if len(labels) == 0:
+        return []
+
+    return np.asarray(list(labels), dtype=np.int64)[:, head].tolist()
 
 
 def multihead_gold_spans(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import tempfile
 
 import numpy as np
@@ -67,7 +68,6 @@ def predict_logits(
                 temporary_dir,
                 per_device_eval_batch_size=batch_size,
                 use_cpu=on_cpu,
-                fp16=not on_cpu,
             ),
             trainer_class,
             collator,
@@ -157,7 +157,9 @@ def _predict(
 ) -> np.ndarray:
     arguments = {
         "model": model,
-        "args": for_inference(training_arguments),
+        "args": dataclasses.replace(
+            for_inference(training_arguments), eval_do_concat_batches=False
+        ),
         "data_collator": collator,
     }
     resolved = trainer_class or resolve_trainer_class(model)
@@ -167,9 +169,28 @@ def _predict(
     except TypeError:
         trainer = resolved(tokenizer=tokenizer, **arguments)
 
-    predictions = trainer.predict(to_dataset(rows)).predictions
+    batches = trainer.predict(to_dataset(rows)).predictions
 
-    if isinstance(predictions, tuple):
-        predictions = predictions[0]
+    return _concatenate_batches(
+        [batch[0] if isinstance(batch, tuple) else batch for batch in batches]
+    )
 
-    return np.asarray(predictions)
+
+def _concatenate_batches(batches: list[np.ndarray], padding_index: int = -100) -> np.ndarray:
+    """
+    One array from per-batch predictions, padded on the right to the widest batch.
+
+    What `Trainer` returns when it concatenates the batches itself, but done once:
+    concatenating after every batch on the device made the allocator cache every
+    intermediate size, up to the whole GPU for a test set.
+    """
+    width = max(batch.shape[1] for batch in batches)
+    shape = (sum(len(batch) for batch in batches), width, *batches[0].shape[2:])
+    predictions = np.full(shape, padding_index, dtype=batches[0].dtype)
+    start = 0
+
+    for batch in batches:
+        predictions[start : start + len(batch), : batch.shape[1]] = batch
+        start += len(batch)
+
+    return predictions

@@ -15,7 +15,7 @@ DEFAULTS: dict[str, Any] = {
     "gradient_accumulation_steps": 1,
     "weight_decay": 0.01,
     "max_grad_norm": 1.0,
-    "optim": "adamw_torch",
+    "optim": "adamw_torch_fused",
     "lr_scheduler_type": "linear",
     "logging_strategy": "epoch",
     "eval_strategy": "epoch",
@@ -28,7 +28,7 @@ DEFAULTS: dict[str, Any] = {
     "bf16": False,
     "seed": 42,
     "report_to": "none",
-    "dataloader_num_workers": 0,
+    "dataloader_num_workers": 2,
     "ddp_find_unused_parameters": False,
 }
 

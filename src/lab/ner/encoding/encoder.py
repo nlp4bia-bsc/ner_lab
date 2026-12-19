@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from functools import partial
+from itertools import chain, islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -28,6 +32,9 @@ if TYPE_CHECKING:
 WindowStrategy = Callable[[list[dict], list[dict], list[dict], str, int], list[dict]]
 
 BUILTIN_STRATEGIES = ("greedy", "context")
+
+MIN_DOCUMENTS_PER_WORKER = 8
+DOCUMENTS_PER_TASK = 4
 
 
 class PartitionEncoder(Protocol):
@@ -66,6 +73,7 @@ class Encoder:
         min_sentence_tokens: int = 4,
         documents_per_batch: int = 500,
         require_target_label: bool = True,
+        workers: int | None = None,
     ) -> None:
         self.tokenizer = tokenizer
         self.target_label = target_label
@@ -77,6 +85,7 @@ class Encoder:
         self.min_sentence_tokens = min_sentence_tokens
         self.documents_per_batch = documents_per_batch
         self.require_target_label = require_target_label
+        self.workers = workers
 
         self.prefix_ids, self.suffix_ids = special_token_template(tokenizer)
         self.max_content_length = compute_max_content_length(
@@ -105,11 +114,7 @@ class Encoder:
         )
 
     def encode_parquet(self, path: str | Path) -> pd.DataFrame:
-        """
-        Encode a corpus parquet, streaming it so a large one is never fully loaded.
-
-        Documents are read in `documents_per_batch`-sized batches.
-        """
+        """Encode a corpus parquet, read `documents_per_batch` documents at a time."""
         return self._encode(read_parquet_documents(path, self.documents_per_batch))
 
     def encode_document(self, doc_id: str, text: str, entities: list[dict]) -> list[dict]:
@@ -128,12 +133,14 @@ class Encoder:
         return [self._row(tokens, window, entities, doc_id) for window in windows]
 
     def _encode(self, documents: Iterable[tuple[str, str, list[dict]]]) -> pd.DataFrame:
-        rows: list[dict] = []
         labels_seen: set[str] = set()
 
-        for doc_id, text, entities in documents:
-            labels_seen.update(str(entity["label"]) for entity in entities)
-            rows.extend(self.encode_document(doc_id, text, entities))
+        def seen(documents):
+            for document in documents:
+                labels_seen.update(str(entity["label"]) for entity in document[2])
+                yield document
+
+        rows = [row for rows in encode_documents(self, seen(documents)) for row in rows]
 
         if self.require_target_label and self.target_label not in labels_seen:
             raise ValueError(
@@ -321,3 +328,56 @@ def read_parquet_documents(
                 document["text"],
                 json.loads(document["entities_json"]),
             )
+
+
+def available_cpus() -> int:
+    """
+    The CPUs this process may run on, from its affinity mask, which job schedulers and
+    cpusets narrow; `os.cpu_count()` counts the machine's. A CPU quota is not reflected.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        return len(os.sched_getaffinity(0))
+
+    return os.cpu_count() or 1
+
+
+def encode_documents(
+    encoder: Any, documents: Iterable[tuple[str, str, list[dict]]]
+) -> Iterator[list[dict]]:
+    """
+    Each document's rows from `encoder.encode_document`, in document order.
+
+    Sentence segmentation and tokenization run in Python, one document at a time, so the
+    documents go to `encoder.workers` processes (every CPU this process may use when `None`)
+    `DOCUMENTS_PER_TASK` at a time, which keeps a long document from holding up the rest;
+    every text is queued at once. Fewer than `MIN_DOCUMENTS_PER_WORKER` documents per worker
+    in the first `encoder.documents_per_batch`, `workers=1`, or a daemonic caller, which may
+    not start processes, encode in this process.
+    """
+    documents = iter(documents)
+    first = list(islice(documents, encoder.documents_per_batch))
+    documents = chain(first, documents)
+    workers = available_cpus() if encoder.workers is None else encoder.workers
+    workers = min(workers, len(first) // MIN_DOCUMENTS_PER_WORKER)
+
+    if multiprocessing.current_process().daemon:
+        workers = 1
+
+    if workers <= 1:
+        yield from (encoder.encode_document(*document) for document in documents)
+        return
+
+    with ProcessPoolExecutor(workers, initializer=_set_worker_encoder, initargs=(encoder,)) as pool:
+        yield from pool.map(_encode_in_worker, documents, chunksize=DOCUMENTS_PER_TASK)
+
+
+_worker_encoder = None
+
+
+def _set_worker_encoder(encoder: Any) -> None:
+    global _worker_encoder
+    _worker_encoder = encoder
+
+
+def _encode_in_worker(document: tuple[str, str, list[dict]]) -> list[dict]:
+    return _worker_encoder.encode_document(*document)

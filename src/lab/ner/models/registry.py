@@ -10,6 +10,7 @@ from transformers import AutoModel, AutoModelForTokenClassification
 
 from lab.ner.models.lab_ner import LabNerCRFConfig, LabNerCRFForTokenClassification
 from lab.ner.models.lab_ner.bio import normalize_id2label, normalize_label2id
+from lab.ner.models.lab_ner.modeling_lab_ner import without_pooler
 
 Architecture = Callable[..., Any]
 
@@ -103,8 +104,8 @@ def build_crf_model(
 
 
 def load_backbone(base_model: str):
-    """The pretrained encoder at `base_model`, without a head, in float32."""
-    return AutoModel.from_pretrained(base_model, dtype=torch.float32)
+    """The pretrained encoder at `base_model`, without a head or pooler, in float32."""
+    return without_pooler(AutoModel.from_pretrained, base_model, dtype=torch.float32)
 
 
 def architecture_name(architecture: str | Architecture) -> str:
